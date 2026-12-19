@@ -1,0 +1,6 @@
+global:
+  scrape_interval: 2s
+scrape_configs:
+  - job_name: shop
+    static_configs:
+      - targets: [auth:8000, catalog-1:8000, catalog-2:8000, order:8000, payment:8000, notification:8000, analytics:8000, gateway:8000]

@@ -1,0 +1,143 @@
+x-app: &app
+  image: ais9-app:v1
+  pull_policy: never
+  restart: on-failure
+  # Promtail читает события из файлов Docker.
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "2"}
+  env_file:
+    - path: .env
+      required: false
+  volumes: ["keys:/keys:ro"]
+  depends_on:
+    postgres: &ready {condition: service_healthy}
+    rabbit: *ready
+    consul: *ready
+    jaeger: {condition: service_started}
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health')"]
+    interval: 10s
+    start_period: 15s
+    start_interval: 2s
+    timeout: 4s
+    retries: 6
+
+services:
+  # При первом запуске без .env создаём ключи в локальном томе.
+  init-keys:
+    image: postgres:16-alpine
+    volumes: ["keys:/keys"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for key in JWT_SECRET POSTGRES_PASSWORD; do
+          if [ ! -s /keys/$$key ]; then
+            cat /proc/sys/kernel/random/uuid > /keys/$$key
+          fi
+        done
+  postgres:
+    image: postgres:16-alpine
+    depends_on:
+      init-keys: {condition: service_completed_successfully}
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export POSTGRES_PASSWORD="$${POSTGRES_PASSWORD:-$$(cat /keys/POSTGRES_PASSWORD)}"
+        exec docker-entrypoint.sh postgres
+    volumes:
+      - keys:/keys:ro
+      - data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "postgres"]
+      interval: 3s
+      retries: 20
+  rabbit:
+    image: rabbitmq:3-management
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      retries: 20
+  consul:
+    image: hashicorp/consul:1.20
+    command: agent -dev -client=0.0.0.0
+    ports: ["127.0.0.1:8509:8500"]
+    healthcheck:
+      test: ["CMD", "consul", "members"]
+      interval: 3s
+      retries: 20
+  auth:
+    <<: *app
+    environment: {SERVICE: auth}
+    build: .
+    pull_policy: build
+  catalog-1:
+    <<: *app
+    environment: {SERVICE: catalog-1}
+  catalog-2:
+    <<: *app
+    environment: {SERVICE: catalog-2}
+  order:
+    <<: *app
+    environment: {SERVICE: order}
+  payment:
+    <<: *app
+    environment: {SERVICE: payment}
+  notification:
+    <<: *app
+    environment: {SERVICE: notification}
+  analytics:
+    <<: *app
+    environment: {SERVICE: analytics}
+  gateway:
+    <<: *app
+    environment: {SERVICE: gateway}
+    ports: ["127.0.0.1:8009:8000"]
+    depends_on:
+      auth: *ready
+      catalog-1: *ready
+      catalog-2: *ready
+      order: *ready
+      payment: *ready
+      notification: *ready
+      analytics: *ready
+  jaeger:
+    image: jaegertracing/all-in-one:1.68.0
+    ports: ["127.0.0.1:16689:16686"]
+  loki:
+    image: grafana/loki:3.5.0
+  promtail:
+    image: grafana/promtail:3.5.0
+    volumes:
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ./promtail.yml:/etc/promtail/config.yml:ro
+    command: -config.file=/etc/promtail/config.yml
+  prometheus:
+    image: prom/prometheus:v3.3.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-remote-write-receiver"]
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+  grafana:
+    image: grafana/grafana:11.6.0
+    ports: ["127.0.0.1:3009:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_DASHBOARDS_MIN_REFRESH_INTERVAL: 2s
+    volumes:
+      - ./grafana:/etc/grafana/provisioning:ro
+      - ./dashboards:/dashboards:ro
+  k6:
+    image: grafana/k6:1.0.0
+    profiles: [test]
+    volumes: ["./load.js:/load.js:ro"]
+    environment:
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      K6_PROMETHEUS_RW_PUSH_INTERVAL: 2s
+    command: run --quiet -o experimental-prometheus-rw /load.js
+volumes:
+  keys:
+  data:
+
+
